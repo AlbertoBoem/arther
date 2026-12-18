@@ -273,13 +273,19 @@ export function createTheremin(config) {
   const woodColor = photo.woodColor !== undefined ? photo.woodColor : SEPIA_SHADOW;
   const woodOpacity = photo.woodOpacity !== undefined ? photo.woodOpacity : 0.9;
 
-  PHOTO_UNIFORMS.uPhotoGrain.value = photo.grain !== undefined ? photo.grain : 0.16;
+  // Recording mode: per-pixel grain re-rolled every frame is the worst case for
+  // the capture's video encoder, and the flicker reads as exposure pumping.
+  const recording = !!photo.recording;
+  PHOTO_UNIFORMS.uPhotoGrain.value = recording ? 0 : (photo.grain !== undefined ? photo.grain : 0.16);
   PHOTO_UNIFORMS.uPhotoVignette.value = photo.vignette !== undefined ? photo.vignette : 0.55;
 
   const woodMat = photoMat(woodColor, woodOpacity, { wood: true, solid: true });
   const edgeMat = photoMat(SEPIA_LIGHT, 0.7, { line: true });
   const mouldMat = photoMat(SEPIA_MID, 0.55, { line: true });
-  const metalMat = () => photoMat(NICKEL, 0.95, { metal: true });
+  // Metal parts write depth too. Anything without depth is drawn in the late
+  // transparent pass and gets no depth of its own for the Spectacles
+  // compositor to warp it with; on capture that is where pieces went missing.
+  const metalMat = () => photoMat(NICKEL, 0.95, { metal: true, solid: true });
 
   function addSolid(geometry, material, edges = true) {
     const mesh = new THREE.Mesh(geometry, material);
@@ -378,8 +384,8 @@ export function createTheremin(config) {
   // Each has a small pilot lamp beside it, the on/off indicator: on a sepia
   // print a colour change wouldn't read, a lit lamp does.
   const plateY = BODY.frontTop - 0.07;
-  const plateZ = BODY.d / 2 + 0.002;
-  const plate = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.04, 0.004), photoMat(0x4a3624, 0.95, { lit: true }));
+  const plateZ = BODY.d / 2 + 0.003;   // back face 1mm proud of the cabinet, not coplanar
+  const plate = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.04, 0.004), photoMat(0x4a3624, 0.95, { lit: true, solid: true }));
   plate.position.set(0, plateY, plateZ);
   group.add(plate);
   const plateRim = new THREE.LineLoop(rectGeometry(0.15, 0.04), photoMat(NICKEL, 0.8, { line: true }));
@@ -399,7 +405,7 @@ export function createTheremin(config) {
   const lampGeo = new THREE.SphereGeometry(0.0045, 10, 8);
   const lampGlowGeo = new THREE.CircleGeometry(0.011, 20);
   function makeLamp(x) {
-    const lamp = new THREE.Mesh(lampGeo, photoMat(NICKEL_HOT, 0.25));
+    const lamp = new THREE.Mesh(lampGeo, photoMat(NICKEL_HOT, 0.25, { solid: true }));
     lamp.position.set(x, plateY, plateZ + 0.004);
     const glow = new THREE.Mesh(lampGlowGeo, photoMat(LAMP_GLOW, 0));
     glow.position.set(0, 0, 0.001);
@@ -428,7 +434,7 @@ export function createTheremin(config) {
 
   const insulator = new THREE.Mesh(
     new THREE.CylinderGeometry(0.009, 0.013, 0.026, 14),
-    photoMat(SEPIA_MID, 0.8, { lit: true })
+    photoMat(SEPIA_MID, 0.8, { lit: true, solid: true })
   );
   insulator.position.set(ANT.x, antennaBaseY + 0.013, ANT.z);
   group.add(insulator);
@@ -452,14 +458,14 @@ export function createTheremin(config) {
   group.add(halo);
 
   // the bead rides up the rod with the note — the main pitch feedback
-  const bead = new THREE.Mesh(new THREE.SphereGeometry(0.0115, 14, 10), photoMat(NICKEL_HOT, 0.4, { metal: true }));
+  const bead = new THREE.Mesh(new THREE.SphereGeometry(0.0115, 14, 10), photoMat(NICKEL_HOT, 0.4, { metal: true, solid: true }));
   bead.position.set(ANT.x, antennaBaseY, ANT.z);
   group.add(bead);
 
   // ---- volume loop (left side) -------------------------------------------
   const loop = new THREE.Mesh(
     new THREE.TubeGeometry(loopCurve(), 140, LOOP.tube, 7, false),
-    photoMat(CYAN, 0.95, { metal: true })
+    photoMat(CYAN, 0.95, { metal: true, solid: true })
   );
   loop.position.set(LOOP.x, LOOP.y, LOOP.z);
   group.add(loop);
@@ -468,7 +474,7 @@ export function createTheremin(config) {
   const bushGeo = new THREE.CylinderGeometry(0.0085, 0.0085, 0.012, 12);
   bushGeo.rotateZ(Math.PI / 2);
   for (const sz of [-1, 1]) {
-    const bush = new THREE.Mesh(bushGeo, photoMat(SEPIA_MID, 0.8, { lit: true }));
+    const bush = new THREE.Mesh(bushGeo, photoMat(SEPIA_MID, 0.8, { lit: true, solid: true }));
     bush.position.set(-BODY.w / 2 - 0.005, LOOP.y, LOOP.z + sz * LOOP.neck);
     group.add(bush);
   }
@@ -490,6 +496,10 @@ export function createTheremin(config) {
   );
   deadWire.position.set(LOOP.x, LOOP.y, LOOP.z);
   group.add(deadWire);
+
+  // Hidden, not just transparent: at opacity 0 they were still drawn every frame.
+  deadFill.visible = false;
+  deadWire.visible = false;
 
   const deadZone = { fill: deadFill, wire: deadWire, radius: deadRadius };
 
@@ -547,6 +557,7 @@ export function createTheremin(config) {
   };
   const diag = { ctx: '?', raw: '?', paused: false, right: 0, left: 0, level: 0, amp: -1, reason: 'init', error: null };
   let readoutClock = 0;
+  let readoutBlank = false;
   const readoutPeriod = 1 / Math.max(1, config.visuals.readoutHz);
   const SERIF = 'Georgia, "Times New Roman", serif';
 
@@ -561,7 +572,15 @@ export function createTheremin(config) {
     // Single master toggle for the whole panel. Off means genuinely blank —
     // no note, no frequency, no level bar, no diagnostics — not just the
     // debug lines at the bottom.
-    if (!config.debug.hud) { texture.needsUpdate = true; return; }
+    // HUD off: hide the plane and stop re-uploading a blank texture 8 times a
+    // second. Texture uploads stall the GPU, and a late frame is what tears in
+    // the Spectacles capture.
+    readout.visible = !!config.debug.hud;
+    if (!config.debug.hud) {
+      if (!readoutBlank) { readoutBlank = true; texture.needsUpdate = true; }
+      return;
+    }
+    readoutBlank = false;
 
     // note name
     ctx.textBaseline = 'alphabetic';
@@ -716,7 +735,7 @@ export function createTheremin(config) {
   let dip = 0;
   function updatePhoto(dt) {
     photoClock += dt;
-    const amount = photo.flicker !== undefined ? photo.flicker : 0.06;
+    const amount = recording ? 0 : (photo.flicker !== undefined ? photo.flicker : 0.06);
     const wobble = 0.5 + 0.5 * Math.sin(photoClock * 7.7) * Math.sin(photoClock * 2.3 + 1.1);
     // an occasional quick dip, like a frame that came out a little dark
     if (Math.random() < dt * 0.5) dip = amount * 1.6;

@@ -12,7 +12,9 @@ export const CONFIG = {
     // browser page is still visible behind the AR content.
     hideCanvasInXR: false,
     antialias: true,
-    near: 0.02,
+    // 0.05 rather than 0.02: depth precision depends mostly on the near plane,
+    // and nothing in this app comes closer to the eyes than ~10cm.
+    near: 0.05,
     far: 20
   },
 
@@ -253,7 +255,11 @@ export const CONFIG = {
       // On an additive display brightness IS solidity: dark reads as see-through.
       woodColor: 0xa47650,  // lacquered wood: brighter = more solid on Spectacles
       woodOpacity: 1.0,
-      legsToFloor: true     // stretch the legs down to the floor when it is known
+      legsToFloor: true,    // stretch the legs down to the floor when it is known
+      // Clean capture for promo footage: switches off grain and flicker, which
+      // the Spectacles video encoder turns into blocky mush. Look is otherwise
+      // identical. Leave false for normal play if you like the old-print feel.
+      recording: false
     }
   },
 
