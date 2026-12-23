@@ -38,11 +38,15 @@ const CYAN = 0xe9dfca;           // volume side: a paler, cooler tone of the sam
 // The slanted lid (the music desk) is low at the front and rises to a flat
 // strip at the back, where the antenna stands.
 const BODY = { w: 0.40, d: 0.26, bottom: -0.36, frontTop: -0.035, slopeBack: -0.075, backTop: 0.065 };
-const CAP = 0.008;                               // thickness of the lid and back strip
+const CAP = 0.008;                               // thickness of the lid
+// The back strip stands taller than the lid, so the lid's upper end is buried
+// inside it instead of poking through its top at a shallow angle. That shallow
+// crossing was the bar that flickered in and out under the antenna.
+const STRIP_H = 0.013;
 const PLINTH = { h: 0.035, overhang: 0.012 };    // apron band where the legs join
 const LEG = { top: 0.02, bottom: 0.011, inset: 0.032, defaultLength: 0.6, min: 0.3, max: 1.2 };
-const ANT = { x: 0.165, z: -0.105, len: 0.50, r: 0.005 };
-const LOOP = { x: -0.325, y: -0.005, z: 0.0, r: 0.09, tube: 0.0055, neck: 0.018 };
+const ANT = { x: 0.165, z: -0.105, len: 0.50, r: 0.0065 };
+const LOOP = { x: -0.325, y: -0.005, z: 0.0, r: 0.09, tube: 0.0068, neck: 0.018 };
 const METER_SEGMENTS = 9;
 
 // ---- the old-photograph shader patch --------------------------------------
@@ -102,8 +106,11 @@ const PHOTO_FRAG = /* glsl */`
     float lam = max( dot( pn, pl ), 0.0 );
     float ndv = clamp( dot( pn, pv ), 0.0, 1.0 );
     #ifdef PHOTO_METAL
-      float spec = pow( max( dot( reflect( -pv, pn ), pl ), 0.0 ), 14.0 );
-      photoK = 0.38 + 0.45 * lam + 1.6 * spec;
+      // High floor: on an additive display a dim rod reads as see-through,
+      // and a narrow highlight only shows up close at one angle. So the metal
+      // glows evenly and the highlight is broad and gentle.
+      float spec = pow( max( dot( reflect( -pv, pn ), pl ), 0.0 ), 6.0 );
+      photoK = 0.95 + 0.3 * lam + 0.6 * spec;
     #else
       // High floor: faces turned from the light must stay bright enough to
       // read as solid on a see-through display.
@@ -121,8 +128,11 @@ const PHOTO_FRAG = /* glsl */`
     photoK *= smoothstep( PHOTO_FADE_LO, PHOTO_FADE_HI, vPhotoObj.y );
   #endif
   // Print vignette: the instrument's extremities fall off a little.
-  float pd = length( vPhotoWorld - uPhotoCentre );
-  photoK *= mix( 1.0, uPhotoVignette, smoothstep( 0.25, 0.85, pd ) );
+  #ifndef PHOTO_METAL
+    // (not on metal: the rod tip is the farthest point and must stay bright)
+    float pd = length( vPhotoWorld - uPhotoCentre );
+    photoK *= mix( 1.0, uPhotoVignette, smoothstep( 0.25, 0.85, pd ) );
+  #endif
   // Film grain, re-rolled every frame.
   float grain = photoHash( floor( gl_FragCoord.xy * 0.75 ) + fract( uPhotoTime * 7.31 ) * 311.0 );
   photoK *= 1.0 + ( grain - 0.5 ) * 2.0 * uPhotoGrain;
@@ -130,6 +140,11 @@ const PHOTO_FRAG = /* glsl */`
   // Collapse to luminance and re-tint toward print sepia.
   float lum = dot( outgoingLight, vec3( 0.2126, 0.7152, 0.0722 ) );
   outgoingLight = mix( outgoingLight, lum * vec3( 1.18, 0.98, 0.74 ), 0.6 ) * photoK;
+  #ifdef PHOTO_SOLID
+    // Opaque output ignores alpha, so opacity becomes brightness here: dimming
+    // a knob or the idle rod still works, exactly as it did when additive.
+    outgoingLight *= opacity;
+  #endif
 }
 `;
 
@@ -139,13 +154,18 @@ const PHOTO_FRAG = /* glsl */`
  * in geometry-local y, solid (writes depth, drawn front-to-back before the rest).
  */
 function photoMat(color, opacity, opts = {}) {
-  // Solids go in the opaque pass: three sorts that front-to-back, so with
-  // depth writes a near panel hides what's behind it. They still blend
-  // additively (three only switches blending off for NormalBlending).
+  // Solids are truly opaque: normal blending, depth writes, the opaque pass.
+  // They used to blend additively, which made draw order matter: whenever a
+  // farther solid happened to be drawn before a nearer one over it, the two
+  // colours ADDED. three sorts by each object's centre, so the order flipped
+  // with viewing distance, and the back strip over the cabinet body lit up as
+  // a bright bar at 30-50cm. On Spectacles the display itself adds the frame
+  // to the room, so an opaque solid looks exactly as an additive one did.
+  // Transparent parts (glows, lines, halo) stay additive.
   const params = {
     color, opacity,
     transparent: !opts.solid,
-    blending: THREE.AdditiveBlending,
+    blending: opts.solid ? THREE.NormalBlending : THREE.AdditiveBlending,
     depthWrite: !!opts.solid
   };
   const material = opts.line
@@ -159,6 +179,7 @@ function photoMat(color, opacity, opts = {}) {
   }
 
   const defines = {};
+  if (opts.solid) defines.PHOTO_SOLID = '';
   if (!opts.line && (opts.lit || opts.metal || opts.wood)) defines.PHOTO_LIT = '';
   if (opts.metal) defines.PHOTO_METAL = '';
   if (opts.wood) defines.PHOTO_WOOD = '';
@@ -315,9 +336,11 @@ export function createTheremin(config) {
   );
 
   // flat strip at the back of the lid, where the antenna stands
-  const stripDepth = BODY.d / 2 + BODY.slopeBack + 0.006;
-  const strip = addSolid(new THREE.BoxGeometry(BODY.w + 0.012, CAP, stripDepth), woodMat);
-  strip.position.set(0, BODY.backTop + CAP / 2, -BODY.d / 2 + stripDepth / 2 - 0.003);
+  // Front face sits exactly at the top of the slope; the lid runs into it and
+  // its end is hidden inside. 4mm wider than the lid so no side faces coincide.
+  const stripDepth = BODY.d / 2 + BODY.slopeBack + 0.003;
+  const strip = addSolid(new THREE.BoxGeometry(BODY.w + 0.016, STRIP_H, stripDepth), woodMat);
+  strip.position.set(0, BODY.backTop + STRIP_H / 2, -BODY.d / 2 + stripDepth / 2 - 0.003);
 
   // the music-rest lip across the bottom of the desk
   const ledge = addSolid(new THREE.BoxGeometry(BODY.w + 0.01, 0.016, 0.014), woodMat);
@@ -385,7 +408,7 @@ export function createTheremin(config) {
   // print a colour change wouldn't read, a lit lamp does.
   const plateY = BODY.frontTop - 0.07;
   const plateZ = BODY.d / 2 + 0.003;   // back face 1mm proud of the cabinet, not coplanar
-  const plate = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.04, 0.004), photoMat(0x4a3624, 0.95, { lit: true, solid: true }));
+  const plate = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.04, 0.004), photoMat(0xc9ab80, 1, { lit: true, solid: true }));   // light brass: opaque now, so it needs its own brightness
   plate.position.set(0, plateY, plateZ);
   group.add(plate);
   const plateRim = new THREE.LineLoop(rectGeometry(0.15, 0.04), photoMat(NICKEL, 0.8, { line: true }));
@@ -430,11 +453,11 @@ export function createTheremin(config) {
   }
 
   // ---- pitch antenna (back right corner) ---------------------------------
-  const antennaBaseY = BODY.backTop + CAP;
+  const antennaBaseY = BODY.backTop + STRIP_H;
 
   const insulator = new THREE.Mesh(
     new THREE.CylinderGeometry(0.009, 0.013, 0.026, 14),
-    photoMat(SEPIA_MID, 0.8, { lit: true, solid: true })
+    photoMat(0xd4bc96, 1, { lit: true, solid: true })
   );
   insulator.position.set(ANT.x, antennaBaseY + 0.013, ANT.z);
   group.add(insulator);
@@ -474,7 +497,7 @@ export function createTheremin(config) {
   const bushGeo = new THREE.CylinderGeometry(0.0085, 0.0085, 0.012, 12);
   bushGeo.rotateZ(Math.PI / 2);
   for (const sz of [-1, 1]) {
-    const bush = new THREE.Mesh(bushGeo, photoMat(SEPIA_MID, 0.8, { lit: true, solid: true }));
+    const bush = new THREE.Mesh(bushGeo, photoMat(0xd4bc96, 1, { lit: true, solid: true }));
     bush.position.set(-BODY.w / 2 - 0.005, LOOP.y, LOOP.z + sz * LOOP.neck);
     group.add(bush);
   }
@@ -693,9 +716,9 @@ export function createTheremin(config) {
   // ---- per-frame state --------------------------------------------------
   function setPitchState(t, freq, note, cents, distance, tracked, snapped) {
     bead.position.y = antennaBaseY + clamp01(t) * ANT.len;
-    bead.material.opacity = tracked ? 0.75 : 0.4;
+    bead.material.opacity = tracked ? 1 : 0.8;
     halo.material.opacity = tracked ? 0.02 + clamp01(t) * 0.07 : 0.01;
-    antenna.material.opacity = tracked ? 0.95 : Math.max(0.6, config.visuals.dimWhenIdle);
+    antenna.material.opacity = tracked ? 1 : Math.max(0.85, config.visuals.dimWhenIdle);
 
     for (const ring of pitchRings) {
       const near = Math.abs(distance - ring.userData.radius);
@@ -714,7 +737,7 @@ export function createTheremin(config) {
     for (let i = 0; i < METER_SEGMENTS; i++) {
       meter[i].material.opacity = i < lit ? 0.85 : 0.1;
     }
-    loop.material.opacity = tracked ? 0.95 : Math.max(0.6, config.visuals.dimWhenIdle);
+    loop.material.opacity = tracked ? 1 : Math.max(0.85, config.visuals.dimWhenIdle);
 
     // Dead-zone bubble stays hidden in play.
     deadZone.fill.material.opacity = 0;
