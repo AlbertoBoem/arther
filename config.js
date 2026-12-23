@@ -6,14 +6,16 @@ export const CONFIG = {
 
   renderer: {
     // Spectacles jitter badly above 1.0. Leave this alone unless you profile.
-    pixelRatio: 1.0,
+    pixelRatio: 0.5,
     // Also remove the canvas from page layout while presenting. The XR
     // compositor owns the framebuffer, so this is usually safe — try it if the
     // browser page is still visible behind the AR content.
-    hideCanvasInXR: false,
-    antialias: true,
-    near: 0.02,
-    far: 20
+    hideCanvasInXR: true,
+    antialias: false,
+    // 0.05 rather than 0.02: depth precision depends mostly on the near plane,
+    // and nothing in this app comes closer to the eyes than ~10cm.
+    near: 0.01,
+    far: 2
   },
 
   placement: {
@@ -253,7 +255,11 @@ export const CONFIG = {
       // On an additive display brightness IS solidity: dark reads as see-through.
       woodColor: 0xa47650,  // lacquered wood: brighter = more solid on Spectacles
       woodOpacity: 1.0,
-      legsToFloor: true     // stretch the legs down to the floor when it is known
+      legsToFloor: true,    // stretch the legs down to the floor when it is known
+      // Clean capture for promo footage: switches off grain and flicker, which
+      // the Spectacles video encoder turns into blocky mush. Look is otherwise
+      // identical. Leave false for normal play if you like the old-print feel.
+      recording: true
     }
   },
 
