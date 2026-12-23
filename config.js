@@ -35,6 +35,37 @@ export const CONFIG = {
     settleDelayMs: 1400    // let the tracker stabilise before anchoring
   },
 
+  // The step before playing: hold both hands at shoulder height and the
+  // instrument is sized and placed to fit them. See calibration.js.
+  calibration: {
+    // false = skip it and use `placement` above, exactly as before.
+    enabled: true,
+    holdMs: 3000,          // how long the pose has to be held still
+    dropBelowHand: 0.15,   // loop height, in metres under the volume hand
+    minScale: 0.55,        // smallest / largest instrument. These also set how
+    maxScale: 1.6,         // close (~28cm) and how far (~80cm) hands can be
+
+    // What counts as the pose. Loose on purpose.
+    minReach: 0.30,        // hands at least this far in front of the head, or
+                           // the cabinet would end up against your chest
+    minBelowEyes: 0.02,    // shoulders are ~25cm below the eyes
+    maxBelowEyes: 0.48,
+    levelTolerance: 0.12,  // height difference allowed between the hands
+    sideBySide: 0.8,       // 1 = hands exactly level with each other in depth
+    minPointing: 0.5,      // how directly the pitch hand points forward, like a
+                           // finger gun (1 = straight ahead, 0.5 = up to 60
+                           // degrees off). null = don't check it
+    stillRadius: 0.05,     // moving further than this restarts the hold
+    graceMs: 300,          // tracking dropouts shorter than this are ignored
+
+    // Not done by now (no hand tracking, say)? Use the default placement
+    // rather than leave the player without an instrument. 0 = wait forever.
+    giveUpMs: 45000,
+    // The rod appears right at your hand, which is the highest note. Stay
+    // silent this long so there's time to draw back from it.
+    quietMs: 1500
+  },
+
   pitch: {
     hand: 'right',
     nearDistance: 0.06,    // palm this close to the rod -> highest note
@@ -130,7 +161,8 @@ export const CONFIG = {
 
   gestures: {
     pinchThreshold: 0.026,
-    // Pinch with both hands at once to re-anchor the instrument in front of you.
+    // Pinch with both hands at once to calibrate again (or, with calibration
+    // disabled, to re-anchor the instrument in front of you).
     reanchorHoldMs: 700
   },
 
@@ -281,4 +313,3 @@ export const CONFIG = {
     forceLevel: null
   }
 };
-

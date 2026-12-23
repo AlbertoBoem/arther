@@ -44,7 +44,7 @@ const CAP = 0.008;                               // thickness of the lid
 // crossing was the bar that flickered in and out under the antenna.
 const STRIP_H = 0.013;
 const PLINTH = { h: 0.035, overhang: 0.012 };    // apron band where the legs join
-const LEG = { top: 0.02, bottom: 0.011, inset: 0.032, defaultLength: 0.6, min: 0.3, max: 1.2 };
+const LEG = { top: 0.02, bottom: 0.011, inset: 0.032, defaultLength: 0.6, min: 0.3, max: 2.0 };
 const ANT = { x: 0.165, z: -0.105, len: 0.50, r: 0.0065 };
 const LOOP = { x: -0.325, y: -0.005, z: 0.0, r: 0.09, tube: 0.0068, neck: 0.018 };
 const METER_SEGMENTS = 9;
@@ -707,10 +707,20 @@ export function createTheremin(config) {
   function setFloor(floorY) {
     let length = LEG.defaultLength;
     if (photo.legsToFloor !== false && typeof floorY === 'number' && isFinite(floorY)) {
-      const wanted = (BODY.bottom - PLINTH.h) - floorY / modelScale;
+      const wanted = (BODY.bottom - PLINTH.h) - floorY / group.scale.y;
       length = Math.min(LEG.max, Math.max(LEG.min, wanted));
     }
     for (const leg of legs) leg.scale.y = length;
+  }
+
+  /** Rod base and loop centre in unscaled model space, for calibration.js. */
+  const anchors = { pitch: localPitchA, volume: localVolume };
+
+  /** Resize the whole instrument. Call before setFloor(). */
+  function setScale(scale) {
+    group.scale.setScalar(scale);
+    // The octave rings mark real distances, so they must not grow with it.
+    for (const ring of pitchRings) ring.scale.setScalar(modelScale / scale);
   }
 
   // ---- per-frame state --------------------------------------------------
@@ -802,6 +812,8 @@ export function createTheremin(config) {
     getHudKnobPosition,
     getTrackKnobPosition,
     getCentre,
+    anchors,
+    setScale,
     setFloor,
     setPitchState,
     setVolumeState,

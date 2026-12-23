@@ -5,6 +5,7 @@ import { createHandTracking } from './hands.js';
 import { createTheremin, createAudioPrompt } from './thereminModel.js';
 import { createThereminAudio } from './thereminAudio.js';
 import { createExpression } from './expression.js';
+import { createCalibration, pointingForward } from './calibration.js';
 
 /**
  * Aether — a WebXR theremin for Snapchat Spectacles.
@@ -14,8 +15,8 @@ import { createExpression } from './expression.js';
  *
  * Session notes specific to Spectacles:
  *  - hit-testing is only emulated, so there is no floor/plane placement here;
- *    the instrument anchors relative to your head a moment after entry, and
- *    you can re-anchor at any time by pinching with both hands.
+ *    the instrument is fitted to your hands in a short calibration step, and
+ *    you can calibrate again at any time by pinching with both hands.
  *  - the experience pauses when the user opens the palm menu, which fires
  *    'visibilitychange' on the session — we mute there so nothing drones on.
  *  - field of view is narrow (~46°), so hands leave tracking constantly. Both
@@ -51,6 +52,13 @@ let lastFrameTime = 0;
 let paused = false;
 let volumeHandSeen = false;
 
+let calibration = null;
+let calibrationPrompt = null;
+let calibrationText = '';    // last text drawn, so the texture isn't re-uploaded
+let calibrating = false;
+let everPlaced = false;
+let quietUntil = 0;          // performance.now() time the note may sound from
+
 let bothPinchMs = 0;
 let hudKnobTouching = false;
 let trackKnobTouching = false;
@@ -80,6 +88,8 @@ const tmpA = new THREE.Vector3();
 const tmpB = new THREE.Vector3();
 const headPos = new THREE.Vector3();
 const headDir = new THREE.Vector3();
+const wristPos = new THREE.Vector3();
+const indexTipPos = new THREE.Vector3();
 
 // ------------------------------------------------------------------- boot
 function withTimeout(promise, ms) {
@@ -264,6 +274,12 @@ async function enter() {
   // Only asks for a gesture if the click-time unlock didn't take.
   if (!audio.isReady || audio.contextState !== 'running') audioPrompt.show();
 
+  if (CONFIG.calibration.enabled) {
+    calibration = createCalibration(CONFIG, theremin.anchors);
+    calibrationPrompt = createAudioPrompt(CONFIG);   // same panel, other words
+    scene.add(calibrationPrompt.group);
+  }
+
   session.addEventListener('end', onSessionEnd);
   session.addEventListener('visibilitychange', onVisibilityChange);
 
@@ -276,6 +292,9 @@ async function enter() {
   sessionStartTime = performance.now();
   lastFrameTime = 0;
   anchored = false;
+  calibrating = false;
+  everPlaced = false;
+  quietUntil = 0;
   paused = false;
   volumeHandSeen = false;
   frameError = null;
@@ -363,20 +382,130 @@ function buildScene() {
   window.addEventListener('resize', onResize);
 }
 
+// ------------------------------------------------------------ calibration
+const CALIBRATION_TEXT = {
+  'show-hands':   ['RAISE BOTH HANDS', 'shoulder height, right hand pointing forward'],
+  'reach-out':    ['REACH FORWARD', 'hold your hands further from your body'],
+  'raise-hands':  ['HANDS HIGHER', 'bring both up to shoulder height'],
+  'lower-hands':  ['HANDS LOWER', 'bring both down to shoulder height'],
+  'level-hands':  ['LEVEL YOUR HANDS', 'both at the same height'],
+  'wider':        ['HANDS APART', 'about as wide as your shoulders'],
+  'closer':       ['HANDS CLOSER', 'about as wide as your shoulders'],
+  'side-by-side': ['HANDS SIDE BY SIDE', 'both the same distance in front of you'],
+  'turn-hand':    ['POINT RIGHT HAND', 'index finger forward, away from you']
+};
+if (CONFIG.pitch.hand === 'left') {
+  CALIBRATION_TEXT['show-hands'][1] = 'shoulder height, left hand pointing forward';
+  CALIBRATION_TEXT['turn-hand'][0] = 'POINT LEFT HAND';
+}
+
+function beginCalibration() {
+  calibration.reset();
+  calibrating = true;
+  anchored = false;
+  theremin.group.visible = false;
+  // drive() doesn't run while calibrating, so nothing else will bring the
+  // note down. The graph itself keeps running at its idle floor.
+  if (audio && audio.isReady) audio.setLevel(0);
+  levelSmoother.reset(0);
+}
+
+function finishCalibration(fit) {
+  calibrating = false;
+  calibrationPrompt.hide();
+  if (!fit && everPlaced) {
+    // Gave up on a RE-calibration: put the instrument back where it was.
+    theremin.group.visible = true;
+    anchored = true;
+  } else {
+    anchorInstrument(fit);
+  }
+  expression.reset();
+  bothPinchMs = -1500;        // the pose must not read as the re-anchor pinch
+  quietUntil = performance.now() + CONFIG.calibration.quietMs;
+}
+
+function showCalibrationText(title, detail) {
+  if (title + detail !== calibrationText) {
+    calibrationText = title + detail;
+    calibrationPrompt.setMessage(title, detail);
+  }
+  calibrationPrompt.show();
+}
+
+/** Per-frame while calibrating, in place of drive(). */
+function calibrate(dt) {
+  try {
+    // The bed keeps its own clock; without this it would freeze mid-pluck if
+    // it was on when the player asked to calibrate again. No-op while it's off.
+    if (audio && audio.isReady) audio.updateDrone(dt, 0);
+
+    const pitchHand = hands.get(CONFIG.pitch.hand);
+    const volumeHand = hands.get(CONFIG.volume.hand);
+    // If audio came back by itself its prompt is still up; don't wait behind it.
+    if (audioPrompt && !audioStarting && audio && audio.isReady && audio.contextState === 'running') {
+      audioPrompt.hide();
+    }
+    // The audio prompt goes first: one panel, one instruction at a time.
+    const audioFirst = !!(audioPrompt && audioPrompt.group.visible);
+
+    camera.getWorldPosition(headPos);
+    const pointing = pointingForward(
+      headPos, pitchHand.palm, volumeHand.palm,
+      hands.joint(CONFIG.pitch.hand, 'wrist', wristPos),
+      hands.joint(CONFIG.pitch.hand, 'index-finger-tip', indexTipPos)
+    );
+    const result = calibration.update(
+      dt * 1000, headPos,
+      pitchHand.tracked && !audioFirst ? pitchHand.palm : null,
+      volumeHand.tracked && !audioFirst ? volumeHand.palm : null,
+      pointing
+    );
+
+    if (result.fit || result.timedOut) {
+      console.log('[aether] calibration:', result.fit || 'gave up, using the previous or default placement');
+      finishCalibration(result.fit);
+    } else if (audioFirst) {
+      calibrationPrompt.hide();
+    } else if (result.step === 'hold') {
+      const left = Math.ceil((1 - result.progress) * CONFIG.calibration.holdMs / 1000);
+      showCalibrationText(`HOLD STILL  ${Math.max(1, left)}`, 'fitting the theremin to your hands');
+    } else {
+      showCalibrationText(...CALIBRATION_TEXT[result.step]);
+    }
+    if (calibrating) calibrationPrompt.update(dt, camera);
+  } catch (error) {
+    // Calibration must never be the reason there is no instrument to play.
+    if (!frameError) {
+      frameError = `calibration: ${error && error.message ? error.message : error}`;
+      console.error('[aether] calibration failed:', error);
+    }
+    finishCalibration(null);
+  }
+}
+
 // -------------------------------------------------------------- anchoring
-function anchorInstrument() {
-  camera.getWorldPosition(headPos);
-  camera.getWorldDirection(headDir);
+/** @param {object|null} fit  from calibration; null = in front of the head */
+function anchorInstrument(fit = null) {
+  if (fit) {
+    theremin.setScale(fit.scale);
+    theremin.group.position.copy(fit.position);
+    theremin.group.rotation.set(0, fit.yaw, 0);
+  } else {
+    camera.getWorldPosition(headPos);
+    camera.getWorldDirection(headDir);
 
-  headDir.y = 0;
-  if (headDir.lengthSq() < 1e-6) headDir.set(0, 0, -1);
-  headDir.normalize();
+    headDir.y = 0;
+    if (headDir.lengthSq() < 1e-6) headDir.set(0, 0, -1);
+    headDir.normalize();
 
-  theremin.group.position.copy(headPos).addScaledVector(headDir, CONFIG.placement.distance);
-  theremin.group.position.y = headPos.y + CONFIG.placement.heightOffset;
+    theremin.setScale(CONFIG.placement.scale);
+    theremin.group.position.copy(headPos).addScaledVector(headDir, CONFIG.placement.distance);
+    theremin.group.position.y = headPos.y + CONFIG.placement.heightOffset;
 
-  // Turn the cabinet so its front (+Z) faces the player.
-  theremin.group.rotation.set(0, Math.atan2(-headDir.x, -headDir.z), 0);
+    // Turn the cabinet so its front (+Z) faces the player.
+    theremin.group.rotation.set(0, Math.atan2(-headDir.x, -headDir.z), 0);
+  }
   theremin.group.visible = true;
   // In local-floor space y = 0 is the floor, so it sits -y below the group.
   if (theremin.setFloor) theremin.setFloor(floorReferenceSpace ? -theremin.group.position.y : null);
@@ -389,6 +518,7 @@ function anchorInstrument() {
   }
 
   anchored = true;
+  everPlaced = true;
 }
 
 // ------------------------------------------------------------- frame loop
@@ -405,15 +535,20 @@ function onFrame(time) {
 
     hands.update(dt * 1000);
 
-    if (!anchored) {
+    if (calibrating) {
+      calibrate(dt);
+    } else if (!anchored) {
       if (performance.now() - sessionStartTime >= CONFIG.placement.settleDelayMs) {
-        anchorInstrument();
+        if (calibration) beginCalibration();
+        else anchorInstrument();
       }
     } else {
       handleReanchorGesture(dt);
-      handleHudKnobToggle();
-      handleTrackKnobToggle();
-      drive(dt);
+      if (anchored) {           // the gesture may have just started a calibration
+        handleHudKnobToggle();
+        handleTrackKnobToggle();
+        drive(dt);
+      }
     }
 
     // Prompt: head-locked, plus a fingertip poke as an alternative to pinching.
@@ -494,7 +629,8 @@ function handleReanchorGesture(dt) {
       // this the jump reads as a huge tremor and detunes the first note after
       // a re-anchor.
       expression.reset();
-      anchorInstrument();
+      if (calibration) beginCalibration();
+      else anchorInstrument();
     }
   } else if (bothPinchMs > 0) {
     bothPinchMs = 0;
@@ -599,13 +735,17 @@ function drive(dt) {
     targetLevel = CONFIG.volume.defaultLevel * CONFIG.volume.maxGain;
     reason = 'default';
   } else {
-    targetLevel = levelFor(lastVolumeDistance, CONFIG.volume);
+    // CONFIG.volume is tuned for the loop at placement.scale. Measuring in
+    // loop sizes keeps "touching the ring = silence" true at any scale.
+    const loopSize = theremin.group.scale.x / CONFIG.placement.scale;
+    targetLevel = levelFor(lastVolumeDistance / loopSize, CONFIG.volume);
     reason = 'playing';
     if (volumeLost) { targetLevel = 0; reason = 'vol-lost'; }
   }
   if (pitchLost) { targetLevel = 0; reason = 'pitch-lost'; }
   if (pitchNeverSeen && !CONFIG.debug.soundWithoutHands) { targetLevel = 0; reason = 'no-hands'; }
   if (paused) { targetLevel = 0; reason = 'paused'; }
+  if (performance.now() < quietUntil) { targetLevel = 0; reason = 'just-placed'; }
 
   // Debug override: bypass every gate above.
   if (CONFIG.debug.forceLevel !== null && CONFIG.debug.forceLevel !== undefined) {
@@ -671,6 +811,10 @@ function onSessionEnd() {
   if (audio) { audio.dispose(); audio = null; }
   if (theremin) { theremin.dispose(); theremin = null; }
   if (audioPrompt) { audioPrompt.dispose(); audioPrompt = null; }
+  if (calibrationPrompt) { calibrationPrompt.dispose(); calibrationPrompt = null; }
+  calibration = null;
+  calibrating = false;
+  calibrationText = '';
 
   window.removeEventListener('resize', onResize);
   if (renderer) {
